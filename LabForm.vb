@@ -1,4 +1,6 @@
 ﻿Imports System.Reflection
+Imports System.IO
+Imports System.Text
 
 Public Class LabForm
     Inherits LabWindow
@@ -21,7 +23,120 @@ Public Class LabForm
     Private revealed As Boolean
     Private ready As Boolean
 
+    Private ReadOnly progressPath As String
+    Private savedText As String
+    Private archive As Button
+    Private saveSuspended As Boolean
+
+    Private Function ExperimentText() As String
+        Dim lines As New List(Of String) From {"AeroPair/1", first, second, If(revealed AndAlso choices.Count > 0, choices(position).Title, "")}
+        lines.AddRange(seen)
+        Return String.Join(vbLf, lines.ToArray())
+    End Function
+
+    Private Sub RestoreExperiment(contents As String)
+        Dim lines As String() = contents.Replace(vbCrLf, vbLf).Split(ChrW(10))
+        If lines.Length < 4 OrElse lines(0) <> "AeroPair/1" Then Throw New FormatException("文件不是 AeroPair 实验存档。")
+        Dim a As String = lines(1), b As String = lines(2)
+        If (a <> "" AndAlso a <> "浮筒水上飞机" AndAlso Not Parts.Exists(Function(p) p.Id = a)) OrElse
+           (b <> "" AndAlso (a = "" OrElse b = a OrElse Not Parts.Exists(Function(p) p.Id = b))) Then Throw New FormatException("存档中有无法识别的部件。")
+        Dim results As List(Of Recipe) = Matches(a, b)
+        Dim index As Integer = results.FindIndex(Function(r) r.Title = lines(3))
+        first = a
+        second = b
+        choices = results
+        position = Math.Max(0, index)
+        revealed = index >= 0
+        seen.Clear()
+        For i As Integer = 4 To lines.Length - 1
+            If lines(i) <> "" AndAlso Not seen.Contains(lines(i)) Then seen.Add(lines(i))
+        Next
+        RefreshSelection()
+    End Sub
+
+    Private Shared Sub WriteExperiment(target As String, contents As String)
+        Dim temp As String = Path.Combine(Path.GetDirectoryName(target), Guid.NewGuid().ToString("N") & ".tmp")
+        Try
+            File.WriteAllText(temp, contents, Encoding.UTF8)
+            If File.Exists(target) Then
+                File.Replace(temp, target, Nothing)
+            Else
+                File.Move(temp, target)
+            End If
+        Finally
+            If File.Exists(temp) Then File.Delete(temp)
+        End Try
+    End Sub
+
+    Private Sub SaveProgress()
+        If Not saveSuspended Then
+            Dim contents As String = ExperimentText()
+            If String.Equals(contents, savedText, StringComparison.Ordinal) Then Return
+            Try
+                Directory.CreateDirectory(Path.GetDirectoryName(progressPath))
+                Using guard As New FileStream(progressPath & ".lock", FileMode.OpenOrCreate, FileAccess.Write, FileShare.None)
+                    Dim current As String = If(File.Exists(progressPath), File.ReadAllText(progressPath, Encoding.UTF8), Nothing)
+                    If Not String.Equals(current, savedText, StringComparison.Ordinal) Then Throw New IOException("另一窗口已更新存档，可将本窗口另存为副本。")
+                    WriteExperiment(progressPath, contents)
+                    savedText = contents
+                End Using
+                Return
+            Catch ex As Exception When TypeOf ex Is IOException OrElse TypeOf ex Is UnauthorizedAccessException
+                MsgBox("自动保存失败：" & ex.Message, MsgBoxStyle.Exclamation)
+                saveSuspended = True
+            End Try
+        End If
+        gallery.Text &= "（未自动保存）"
+    End Sub
+
+    Private Sub ExportExperiment(sender As Object, e As EventArgs)
+        Using dialog As New SaveFileDialog With {.Filter = "AeroPair 实验存档 (*.txt)|*.txt", .FileName = "航空实验记录.txt"}
+            If dialog.ShowDialog(Me) <> DialogResult.OK Then Return
+            Try
+                WriteExperiment(dialog.FileName, ExperimentText())
+            Catch ex As Exception When TypeOf ex Is IOException OrElse TypeOf ex Is UnauthorizedAccessException
+                MsgBox("保存副本失败：" & ex.Message, MsgBoxStyle.Exclamation)
+            End Try
+        End Using
+    End Sub
+
+    Private Function ConfirmReplacement(prompt As String) As Boolean
+        Return MsgBox(prompt & vbCrLf & "要保留当前实验，可先选择「另存实验副本」。", MsgBoxStyle.YesNo Or MsgBoxStyle.DefaultButton2 Or MsgBoxStyle.Question, "实验存档") = MsgBoxResult.Yes
+    End Function
+
+    Private Sub ReplaceExperiment(contents As String)
+        Try
+            '确认替换后允许从上一次保存冲突或读取错误恢复。
+            If saveSuspended Then savedText = If(File.Exists(progressPath), File.ReadAllText(progressPath, Encoding.UTF8), Nothing)
+            saveSuspended = False
+            RestoreExperiment(contents)
+        Catch ex As Exception When TypeOf ex Is IOException OrElse TypeOf ex Is UnauthorizedAccessException OrElse TypeOf ex Is FormatException
+            MsgBox("打开实验失败：" & ex.Message, MsgBoxStyle.Exclamation)
+        End Try
+    End Sub
+
+    Private Sub ImportExperiment(sender As Object, e As EventArgs)
+        Using dialog As New OpenFileDialog With {.Filter = "AeroPair 实验存档 (*.txt)|*.txt"}
+            If dialog.ShowDialog(Me) <> DialogResult.OK Then Return
+            Try
+                Dim contents As String = File.ReadAllText(dialog.FileName, Encoding.UTF8)
+                If ConfirmReplacement("用所选存档替换当前实验？") Then ReplaceExperiment(contents)
+            Catch ex As Exception When TypeOf ex Is IOException OrElse TypeOf ex Is UnauthorizedAccessException
+                MsgBox("读取失败：" & ex.Message, MsgBoxStyle.Exclamation)
+            End Try
+        End Using
+    End Sub
+
+    Private Sub NewExperiment(sender As Object, e As EventArgs)
+        If ConfirmReplacement("新建后，当前选择和发现记录都将清空。继续吗？") Then ReplaceExperiment("AeroPair/1" & vbLf & vbLf & vbLf)
+    End Sub
+
     Public Sub New()
+        Me.New(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AeroPair", "当前实验.txt"))
+    End Sub
+
+    Friend Sub New(filePath As String)
+        progressPath = filePath
         LoadCatalog()
         Text = "航空合成实验室 · 构型工作台"
         FormBorderStyle = FormBorderStyle.Sizable
@@ -77,6 +192,14 @@ Public Class LabForm
         chain.Name = "chain"
         history = ActionButton("发现记录", 0, 0, 100, 34)
         clear = ActionButton("重新选取", 0, 0, 100, 34)
+        archive = ActionButton("实验存档 ▾", 0, 0, 115, 34)
+        Dim menu As New ContextMenuStrip()
+        menu.Items.Add("另存实验副本…", Nothing, AddressOf ExportExperiment)
+        menu.Items.Add("打开已有实验…", Nothing, AddressOf ImportExperiment)
+        menu.Items.Add("新建空白实验…", Nothing, AddressOf NewExperiment)
+        archive.ContextMenuStrip = menu
+        AddHandler archive.Click, Sub() menu.Show(archive, 0, archive.Height)
+        AddHandler archive.Disposed, Sub() menu.Dispose()
         AddHandler compare.Click, AddressOf ToggleImage
         AddHandler nextResult.Click, Sub()
                                          position = (position + 1) Mod choices.Count
@@ -91,8 +214,18 @@ Public Class LabForm
                                     SelectParts("")
                                 End Sub
         AddHandler history.Click, AddressOf OpenHistory
-        ready = True
         SelectParts("")
+        Try
+            If File.Exists(progressPath) Then
+                savedText = File.ReadAllText(progressPath, Encoding.UTF8)
+                RestoreExperiment(savedText)
+            End If
+        Catch ex As Exception When TypeOf ex Is IOException OrElse TypeOf ex Is UnauthorizedAccessException OrElse TypeOf ex Is FormatException
+            MsgBox("未能恢复上次实验：" & ex.Message, MsgBoxStyle.Exclamation)
+            saveSuspended = True
+            gallery.Text &= "（未自动保存）"
+        End Try
+        ready = True
     End Sub
 
     Private Sub PartClicked(sender As Object, e As EventArgs)
@@ -110,6 +243,10 @@ Public Class LabForm
         revealed = False
         choices = Matches(first, second)
         position = 0
+        RefreshSelection()
+    End Sub
+
+    Private Sub RefreshSelection()
         For Each card As Button In cards
             Dim key As String = CStr(card.Tag)
             Dim active As Boolean = key = first OrElse key = second
@@ -276,7 +413,8 @@ Public Class LabForm
             End If
             chain.Visible = r.Kind = "float"
         End If
-        gallery.Text = "本次已发现 " & seen.Count.ToString() & " 条组合记录"
+        gallery.Text = "当前实验已发现 " & seen.Count.ToString() & " 条组合记录"
+        If ready Then SaveProgress()
         Arrange()
         canvas.Invalidate()
     End Sub
@@ -286,7 +424,7 @@ Public Class LabForm
             MsgBox("还没有发现。试试细长的机翼和太阳能电池片。", MsgBoxStyle.Information, "发现记录")
             Return
         End If
-        Using book As New Form With {.Text = "本次发现记录", .StartPosition = FormStartPosition.CenterParent, .ClientSize = New Size(600, 360), .Font = Me.Font}
+        Using book As New Form With {.Text = "当前实验的发现记录", .StartPosition = FormStartPosition.CenterParent, .ClientSize = New Size(600, 360), .Font = Me.Font}
             Dim entries As New ListBox With {.Dock = DockStyle.Fill, .HorizontalScrollbar = True}
             entries.Items.AddRange(seen.ToArray())
             book.Controls.Add(entries)
@@ -349,6 +487,7 @@ Public Class LabForm
         selectedLabel.SetBounds(24, y, left - 28, 38)
         clear.SetBounds(24, y + 42, 105, 34)
         history.SetBounds(138, y + 42, 105, 34)
+        archive.SetBounds(252, y + 42, 115, 34)
         gallery.SetBounds(24, y + 83, left - 30, 30)
         resultType.SetBounds(rx, 28, rw, 28)
         resultTitle.SetBounds(rx, 62, rw, 50)
